@@ -1,0 +1,171 @@
+
+import express from 'express';
+import cors from 'cors';
+import rateLimit from 'express-rate-limit';
+import { toNodeHandler } from 'better-auth/node';
+import { env } from './config/env.ts';
+import { docIdFilter, getDatabaseMode, getDb, isDbConfigured } from './db/mongo.ts';
+import { getAuth } from './auth/auth.ts';
+import { mapUserDoc, optionalAuth, verifyToken } from './middleware/auth.ts';
+import { imageUpload, PUBLIC_UPLOADS_DIR, storeUploadedImage } from './middleware/upload.ts';
+import { publicRouter } from './routes/public.ts';
+import { buyerRouter } from './routes/buyer.ts';
+import { sellerRouter } from './routes/seller.ts';
+import { adminRouter } from './routes/admin.ts';
+import { paymentsRouter, handleStripeWebhook } from './routes/payments.ts';
+import { aiRouter } from './routes/ai.ts';
+
+export const app = express();
+
+app.set('trust proxy', 1);
+
+const allowedOrigins = new Set([
+  env.appUrl,
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.has(origin) || origin.endsWith('.run.app')) {
+        callback(null, true);
+      } else {
+        callback(new Error('CORS origin not permitted'));
+      }
+    },
+    credentials: true,
+  })
+);
+
+// Stripe webhook must receive the raw body.
+app.post(
+  '/api/payments/webhook',
+  express.raw({ type: 'application/json' }),
+  handleStripeWebhook
+);
+
+// Better Auth handler must run before express.json().
+app.all('/api/auth/*', async (req, res) => {
+  try {
+    const auth = await getAuth();
+    const handler = toNodeHandler(auth);
+    await handler(req, res);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Authentication service unavailable';
+    res.status(503).json({
+      error: message,
+      code: isDbConfigured() ? 'AUTH_ERROR' : 'DB_NOT_CONFIGURED',
+    });
+  }
+});
+
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+app.use(
+  '/api',
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 400,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests. Please slow down and try again shortly.' },
+  })
+);
+
+app.get('/api/me', optionalAuth, async (req, res) => {
+  let needsAdminSetup = false;
+
+  try {
+    const db = await getDb();
+    const activeAdmins = await db.collection('users').countDocuments({
+      role: 'admin',
+      isBlocked: { $ne: true },
+    });
+    needsAdminSetup = !env.adminEmail && activeAdmins === 0;
+  } catch {
+    needsAdminSetup = false;
+  }
+
+  res.json({
+    user: req.user ?? null,
+    capabilities: {
+      databaseConfigured: isDbConfigured(),
+      databaseMode: getDatabaseMode(),
+      googleAuthEnabled: Boolean(env.googleClientId && env.googleClientSecret),
+      stripeConfigured: Boolean(env.stripeSecretKey),
+      paymentMode: env.stripeSecretKey ? 'stripe' : 'sandbox',
+      aiConfigured: Boolean(env.geminiApiKey),
+      needsAdminSetup,
+    },
+  });
+});
+
+app.post('/api/bootstrap-admin', verifyToken, async (req, res) => {
+  try {
+    if (env.adminEmail) {
+      res.status(403).json({ error: 'Admin role is pre-assigned via server environment configuration.' });
+      return;
+    }
+
+    const db = await getDb();
+    const activeAdmins = await db.collection('users').countDocuments({
+      role: 'admin',
+      isBlocked: { $ne: true },
+    });
+
+    if (activeAdmins > 0) {
+      res.status(403).json({ error: 'An administrator account already exists for this marketplace.' });
+      return;
+    }
+
+    const updated = await db.collection('users').findOneAndUpdate(
+      docIdFilter(req.user!.id),
+      { $set: { role: 'admin', updatedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      res.status(404).json({ error: 'Account record not found.' });
+      return;
+    }
+
+    res.json({ user: mapUserDoc(updated as unknown as Record<string, unknown>) });
+  } catch (err) {
+    res.status(500).json({
+      error: (err as Error).message || 'Unable to initialize administrator account.',
+    });
+  }
+});
+
+app.post('/api/uploads/image', verifyToken, imageUpload.single('image'), async (req, res) => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ error: 'Please select an image file to upload.' });
+      return;
+    }
+
+    const url = await storeUploadedImage(req.file);
+    res.status(201).json({ url });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message || 'Image upload failed' });
+  }
+});
+
+app.use('/api/public', publicRouter);
+app.use('/api/buyer', buyerRouter);
+app.use('/api/seller', sellerRouter);
+app.use('/api/admin', adminRouter);
+app.use('/api/payments', paymentsRouter);
+app.use('/api/ai', aiRouter);
+
+app.use('/uploads', express.static(PUBLIC_UPLOADS_DIR));
+
+app.use('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API route not found.', code: 'API_NOT_FOUND' });
+});
+
+app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  res.status(500).json({ error: err.message || 'Unexpected server error.' });
+});
